@@ -1,0 +1,35 @@
+name: Atualiza os preços
+
+on:
+  schedule:
+    # horários em UTC: 7h47, 10h47 e 21h47 de Brasília
+    - cron: "47 10 * * *"
+    - cron: "47 13 * * *"
+    - cron: "47 0 * * *"
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: [atualiza.py, .github/workflows/diario.yml]
+
+permissions:
+  contents: write
+
+concurrency:
+  group: precos
+
+jobs:
+  atualiza:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - run: python3 atualiza.py
+      - name: Grava se mudou
+        run: |
+          git add dados
+          git diff --cached --quiet && exit 0
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git commit -q -m "Preços e taxas de $(date -u +%d/%m/%Y)"
+          git pull -q --rebase
+          git push -q

@@ -1,0 +1,136 @@
+"""Baixa os preços oficiais do Tesouro Direto e as taxas CDI e Selic e grava em arquivos pequenos.
+
+Fontes públicas:
+  - Tesouro Transparente (preços e taxas dos títulos do Tesouro Direto)
+  - Banco Central do Brasil (séries 12 = CDI e 11 = Selic, em % ao dia)
+
+Se uma fonte falhar, os arquivos dela continuam como estavam.
+"""
+import csv, io, json, os, re, sys, time, urllib.request
+from datetime import date, timedelta
+
+URL_TD = ("https://www.tesourotransparente.gov.br/ckan/dataset/df56aa42-484a-4a59-8184-7676580c81e3/"
+          "resource/796d2059-14e9-44e3-80c9-2d9e30b405c1/download/precotaxatesourodireto.csv")
+URL_BC = "https://api.bcb.gov.br/dados/serie/bcdata.sgs.{s}/dados?formato=json&dataInicial={i}&dataFinal={f}"
+PASTA = os.path.join(os.path.dirname(os.path.abspath(__file__)), "dados")
+HOJE = date.today()
+DESDE = "2025-12-01"  # fixo: quem já usa um título não perde os preços antigos
+
+
+def baixa(url, tentativas=4):
+    erro = None
+    for n in range(tentativas):
+        try:
+            req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0", "Accept": "*/*"})
+            with urllib.request.urlopen(req, timeout=120) as r:
+                return r.read()
+        except Exception as e:  # rede instável: tenta de novo
+            erro = e
+            time.sleep(5 * (n + 1))
+    raise RuntimeError(f"não foi possível baixar {url.split('?')[0]}: {erro}")
+
+
+def iso(d):
+    return f"{d[6:10]}-{d[3:5]}-{d[0:2]}"
+
+
+def num(t):
+    t = (t or "").strip().replace(".", "").replace(",", ".")
+    return float(t) if t else None
+
+
+def grava(nome, dados):
+    caminho = os.path.join(PASTA, nome)
+    os.makedirs(os.path.dirname(caminho), exist_ok=True)
+    with open(caminho, "w", encoding="utf8") as f:
+        json.dump(dados, f, ensure_ascii=False, separators=(",", ":"))
+
+
+def le(nome):
+    try:
+        with open(os.path.join(PASTA, nome), encoding="utf8") as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return None
+
+
+def nome_titulo(tipo, venc):
+    """Nome como aparece no site do Tesouro. Renda+ e Educa+ usam o ano em que os pagamentos começam."""
+    ano = int(venc[:4])
+    if "Renda+" in tipo:
+        ano -= 19
+    elif "Educa+" in tipo:
+        ano -= 4
+    return f"{tipo} {ano}"
+
+
+def id_titulo(tipo, venc):
+    base = re.sub(r"[^a-z0-9]+", "-", tipo.lower().replace("+", " mais ")).strip("-")
+    return f"{base}-{venc}"
+
+
+def tesouro():
+    texto = baixa(URL_TD).decode("latin-1")
+    series = {}
+    for r in csv.DictReader(io.StringIO(texto), delimiter=";"):
+        dia = iso(r["Data Base"])
+        if dia < DESDE:
+            continue
+        venda, compra = num(r["PU Venda Manha"]), num(r["PU Compra Manha"])
+        if not venda or venda <= 0:
+            continue
+        chave = (r["Tipo Titulo"].strip(), iso(r["Data Vencimento"]))
+        series.setdefault(chave, []).append((dia, venda, compra or venda, num(r["Taxa Compra Manha"])))
+    if len(series) < 20:
+        raise RuntimeError(f"poucos títulos no arquivo do Tesouro ({len(series)})")
+    ultimo = max(s[-1][0] for s in map(sorted, series.values()))
+    antes = le("tesouro.json")
+    if antes and antes["em"] > ultimo:
+        raise RuntimeError("o arquivo do Tesouro está mais antigo do que o já gravado")
+    titulos = []
+    for (tipo, venc), serie in sorted(series.items(), key=lambda x: (x[0][0], x[0][1])):
+        serie.sort()
+        cod, (dia, venda, compra, taxa) = id_titulo(tipo, venc), serie[-1]
+        titulos.append({"id": cod, "nome": nome_titulo(tipo, venc), "venc": venc, "em": dia, "pu": venda, "puc": compra, "taxa": taxa})
+        grava(f"precos/{cod}.json", {"id": cod, "p": [[d, v, c] for d, v, c, _ in serie]})
+    nomes = [t["nome"] for t in titulos]
+    if len(set(nomes)) != len(nomes):
+        raise RuntimeError("há títulos com o mesmo nome")
+    grava("tesouro.json", {"em": ultimo, "titulos": titulos})
+    return ultimo
+
+
+def taxas():
+    br = lambda d: d.strftime("%d/%m/%Y")
+    saida = {}
+    for nome, serie in (("cdi", 12), ("selic", 11)):
+        url = URL_BC.format(s=serie, i=br(date.fromisoformat(DESDE)), f=br(HOJE))
+        erro = None
+        for n in range(4):  # o Banco Central às vezes responde uma página de erro com sucesso
+            try:
+                lista = json.loads(baixa(url))
+                saida[nome] = [[iso(x["data"]), float(x["valor"])] for x in lista]
+                erro = None
+                break
+            except (ValueError, KeyError, TypeError) as e:
+                erro = e
+                time.sleep(5 * (n + 1))
+        if erro or len(saida.get(nome, [])) < 200:
+            raise RuntimeError(f"resposta inesperada do Banco Central para {nome}: {erro}")
+    ultimo = min(saida["cdi"][-1][0], saida["selic"][-1][0])
+    grava("taxas.json", saida)
+    return ultimo
+
+
+velho = False
+for rotulo, funcao, arquivo in (("Tesouro", tesouro, "tesouro.json"), ("Taxas", taxas, "taxas.json")):
+    try:
+        print(rotulo, "atualizado até", funcao())
+    except Exception as e:
+        print(rotulo, "FALHOU:", e)
+        d = le(arquivo)
+        ult = (d or {}).get("em") or ((d or {}).get("cdi") or [["0000-00-00"]])[-1][0]
+        # só avisa (falha da rotina) quando os dados já estão velhos
+        if ult < (HOJE - timedelta(days=7)).isoformat():
+            velho = True
+sys.exit(1 if velho else 0)
