@@ -15,6 +15,7 @@ URL_BC = "https://api.bcb.gov.br/dados/serie/bcdata.sgs.{s}/dados?formato=json&d
 PASTA = os.path.join(os.path.dirname(os.path.abspath(__file__)), "dados")
 HOJE = date.today()
 DESDE = "2025-12-01"  # fixo: quem já usa um título não perde os preços antigos
+ANTIGO = "2016-01-01"  # preços e CDI de antes de DESDE ficam à parte (dados/antigos), só para quem informa compras antigas
 
 
 def baixa(url, tentativas=4):
@@ -71,15 +72,18 @@ def id_titulo(tipo, venc):
 
 def tesouro():
     texto = baixa(URL_TD).decode("latin-1")
-    series = {}
+    series, antigas = {}, {}
     for r in csv.DictReader(io.StringIO(texto), delimiter=";"):
         dia = iso(r["Data Base"])
-        if dia < DESDE:
+        if dia < ANTIGO:
             continue
         venda, compra = num(r["PU Venda Manha"]), num(r["PU Compra Manha"])
         if not venda or venda <= 0:
             continue
         chave = (r["Tipo Titulo"].strip(), iso(r["Data Vencimento"]))
+        if dia < DESDE:
+            antigas.setdefault(chave, []).append([dia, compra or venda])
+            continue
         series.setdefault(chave, []).append((dia, venda, compra or venda, num(r["Taxa Compra Manha"])))
     if len(series) < 20:
         raise RuntimeError(f"poucos títulos no arquivo do Tesouro ({len(series)})")
@@ -93,11 +97,35 @@ def tesouro():
         cod, (dia, venda, compra, taxa) = id_titulo(tipo, venc), serie[-1]
         titulos.append({"id": cod, "nome": nome_titulo(tipo, venc), "venc": venc, "em": dia, "pu": venda, "puc": compra, "taxa": taxa})
         grava(f"precos/{cod}.json", {"id": cod, "p": [[d, v, c] for d, v, c, _ in serie]})
+        grava(f"antigos/{cod}.json", {"id": cod, "p": sorted(antigas.get((tipo, venc), []))})
     nomes = [t["nome"] for t in titulos]
     if len(set(nomes)) != len(nomes):
         raise RuntimeError("há títulos com o mesmo nome")
     grava("tesouro.json", {"em": ultimo, "titulos": titulos})
     return ultimo
+
+
+def cdi_antigo():
+    """CDI de antes de DESDE. Não muda mais: baixa uma vez só. O Banco Central aceita no máximo 10 anos por pedido."""
+    if (le("antigos/cdi.json") or {}).get("p"):
+        return "já gravado"
+    br, lista = (lambda d: d.strftime("%d/%m/%Y")), []
+    ini, fim = date.fromisoformat(ANTIGO), date.fromisoformat(DESDE) - timedelta(days=1)
+    while ini <= fim:
+        ate = min(date(ini.year + 4, 12, 31), fim)
+        for n in range(4):
+            try:
+                lista += [[iso(x["data"]), float(x["valor"])] for x in json.loads(baixa(URL_BC.format(s=12, i=br(ini), f=br(ate))))]
+                break
+            except (ValueError, KeyError, TypeError):
+                if n == 3:
+                    raise RuntimeError("resposta inesperada do Banco Central para o CDI antigo")
+                time.sleep(5 * (n + 1))
+        ini = ate + timedelta(days=1)
+    if len(lista) < 2300:
+        raise RuntimeError(f"CDI antigo incompleto ({len(lista)} dias)")
+    grava("antigos/cdi.json", {"p": lista})
+    return f"{len(lista)} dias"
 
 
 def taxas():
@@ -121,6 +149,11 @@ def taxas():
     grava("taxas.json", saida)
     return ultimo
 
+
+try:
+    print("CDI antigo:", cdi_antigo())
+except Exception as e:
+    print("CDI antigo FALHOU:", e)  # tenta de novo na próxima rodada
 
 velho = False
 for rotulo, funcao, arquivo in (("Tesouro", tesouro, "tesouro.json"), ("Taxas", taxas, "taxas.json")):
