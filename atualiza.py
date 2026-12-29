@@ -5,9 +5,14 @@ Fontes públicas:
   - Banco Central do Brasil (séries 12 = CDI e 11 = Selic, em % ao dia)
 
 Se uma fonte falhar, os arquivos dela continuam como estavam.
+
+Uso:
+  python3 atualiza.py          baixa tudo
+  python3 atualiza.py taxas    baixa só o CDI e a Selic
+  python3 atualiza.py falta    não baixa nada; diz o que falta: "preco", "taxas" ou "nada"
 """
 import csv, io, json, os, re, sys, time, urllib.request
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta, timezone
 
 URL_TD = ("https://www.tesourotransparente.gov.br/ckan/dataset/df56aa42-484a-4a59-8184-7676580c81e3/"
           "resource/796d2059-14e9-44e3-80c9-2d9e30b405c1/download/precotaxatesourodireto.csv")
@@ -150,6 +155,39 @@ def taxas():
     return ultimo
 
 
+def feriados(ano):
+    """Feriados nacionais e os dias em que o Tesouro Direto não publica preço (24 e 31 de dezembro)."""
+    a, b, c = ano % 19, ano // 100, ano % 100
+    h = (19 * a + b - b // 4 - (b - (b + 8) // 25 + 1) // 3 + 15) % 30
+    m = (32 + 2 * (b % 4) + 2 * (c // 4) - h - c % 4) % 7
+    n = (a + 11 * h + 22 * m) // 451
+    x = h + m - 7 * n + 114
+    pascoa = date(ano, x // 31, x % 31 + 1)
+    fixos = ((1, 1), (4, 21), (5, 1), (9, 7), (10, 12), (11, 2), (11, 15), (11, 20), (12, 24), (12, 25), (12, 31))
+    return {date(ano, mm, dd) for mm, dd in fixos} | {pascoa + timedelta(days=k) for k in (-48, -47, -2, 60)}
+
+
+def dia_esperado(hoje):
+    """Último dia com preço antes de hoje: é o que o Tesouro publica na manhã de hoje."""
+    d = hoje - timedelta(days=1)
+    while d.weekday() > 4 or d in feriados(d.year):
+        d -= timedelta(days=1)
+    return d.isoformat()
+
+
+def falta(hoje=None):
+    hoje = hoje or datetime.now(timezone(timedelta(hours=-3))).date()  # horário de Brasília
+    alvo, t, x = dia_esperado(hoje), le("tesouro.json") or {}, le("taxas.json") or {}
+    if t.get("em", "") < alvo:
+        return "preco"
+    return "taxas" if any((x.get(k) or [[""]])[-1][0] < alvo for k in ("cdi", "selic")) else "nada"
+
+
+MODO = sys.argv[1] if len(sys.argv) > 1 else ""
+if MODO == "falta":
+    print(falta())
+    sys.exit(0)
+
 try:
     print("CDI antigo:", cdi_antigo())
 except Exception as e:
@@ -157,6 +195,8 @@ except Exception as e:
 
 velho = False
 for rotulo, funcao, arquivo in (("Tesouro", tesouro, "tesouro.json"), ("Taxas", taxas, "taxas.json")):
+    if MODO == "taxas" and rotulo == "Tesouro":
+        continue
     try:
         print(rotulo, "atualizado até", funcao())
     except Exception as e:
