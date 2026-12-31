@@ -2,7 +2,7 @@
 
 Fontes públicas:
   - Tesouro Transparente (preços e taxas dos títulos do Tesouro Direto)
-  - Banco Central do Brasil (séries 12 = CDI e 11 = Selic, em % ao dia)
+  - Banco Central do Brasil (séries 12 = CDI e 11 = Selic, em % ao dia; 433 = IPCA e 189 = IGP-M, em % ao mês)
 
 Se uma fonte falhar, os arquivos dela continuam como estavam.
 
@@ -20,6 +20,8 @@ URL_BC = "https://api.bcb.gov.br/dados/serie/bcdata.sgs.{s}/dados?formato=json&d
 PASTA = os.path.join(os.path.dirname(os.path.abspath(__file__)), "dados")
 HOJE = date.today()
 DESDE = "2025-12-01"  # fixo: quem já usa um título não perde os preços antigos
+# valor atualizado (VNA) dos títulos ligados à inflação: R$ 1.000,00 em julho de 2000, corrigidos mês a mês. Ponto de partida: dezembro de 2025
+VNA_BASE = {"ipca": (433, 4570.147209), "igpm": (189, 6452.526049)}
 ANTIGO = "2016-01-01"  # preços e CDI de antes de DESDE ficam à parte (dados/antigos), só para quem informa compras antigas
 
 
@@ -133,6 +135,30 @@ def cdi_antigo():
     return f"{len(lista)} dias"
 
 
+def vna():
+    """VNA por mês: [["2025-12", valor], ...]. O IPCA de um mês corrige o dia 15 do mês seguinte; o IGP-M, o dia 1º."""
+    saida = {}
+    for nome, (serie, base) in VNA_BASE.items():
+        lista, v = [["2025-12", base]], base
+        for n in range(4):
+            try:
+                meses = json.loads(baixa(URL_BC.format(s=serie, i="01/12/2025", f=HOJE.strftime("%d/%m/%Y"))))
+                break
+            except ValueError:
+                if n == 3:
+                    raise RuntimeError(f"resposta inesperada do Banco Central para {nome}")
+                time.sleep(5 * (n + 1))
+        for x in meses:
+            a, m = int(x["data"][6:10]), int(x["data"][3:5]) + 1
+            v *= 1 + float(x["valor"]) / 100
+            lista.append([f"{a + (m > 12)}-{m - 12 * (m > 12):02d}", round(v, 6)])
+        for (p, _), (q, _) in zip(lista, lista[1:]):
+            if (int(q[:4]) * 12 + int(q[5:])) - (int(p[:4]) * 12 + int(p[5:])) != 1:
+                raise RuntimeError(f"falta um mês na inflação ({nome})")
+        saida[nome] = lista
+    return saida
+
+
 def taxas():
     br = lambda d: d.strftime("%d/%m/%Y")
     saida = {}
@@ -151,6 +177,11 @@ def taxas():
         if erro or len(saida.get(nome, [])) < 200:
             raise RuntimeError(f"resposta inesperada do Banco Central para {nome}: {erro}")
     ultimo = min(saida["cdi"][-1][0], saida["selic"][-1][0])
+    try:
+        saida["vna"] = vna()
+    except Exception as e:  # a inflação sai uma vez por mês: sem resposta, vale a última já gravada
+        print("Inflação FALHOU:", e)
+        saida["vna"] = (le("taxas.json") or {}).get("vna", {})
     grava("taxas.json", saida)
     return ultimo
 
